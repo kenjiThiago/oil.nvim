@@ -183,6 +183,62 @@ a.describe("files adapter", function()
     })
   end)
 
+  a.it("Limits open directories during recursive copy and delete", function()
+    local paths = {}
+    for i = 1, 80 do
+      table.insert(paths, string.format("src/dir_%02d/file.txt", i))
+    end
+    tmpdir:create(paths)
+
+    local uv = vim.uv or vim.loop
+    local orig_opendir = uv.fs_opendir
+    local orig_closedir = uv.fs_closedir
+    local active_dirs = 0
+    local peak_dirs = 0
+
+    uv.fs_opendir = function(path, cb, entries)
+      active_dirs = active_dirs + 1
+      if active_dirs > peak_dirs then
+        peak_dirs = active_dirs
+      end
+      return orig_opendir(path, function(err, fd)
+        if err then
+          active_dirs = active_dirs - 1
+        end
+        cb(err, fd)
+      end, entries)
+    end
+    uv.fs_closedir = function(fd, cb)
+      return orig_closedir(fd, function(...)
+        active_dirs = active_dirs - 1
+        if cb then
+          cb(...)
+        end
+      end)
+    end
+
+    local src = fs.join(tmpdir.path, "src")
+    local dest = fs.join(tmpdir.path, "dest")
+    local copy_err = a.wrap(fs.recursive_copy, 4)("directory", src, dest)
+    local copy_active, copy_peak = active_dirs, peak_dirs
+
+    peak_dirs = 0
+    local delete_err = a.wrap(fs.recursive_delete, 3)("directory", dest)
+    local delete_active, delete_peak = active_dirs, peak_dirs
+
+    uv.fs_opendir = orig_opendir
+    uv.fs_closedir = orig_closedir
+
+    assert.is_nil(copy_err)
+    assert.equals(0, copy_active)
+    assert.is_true(copy_peak > 0 and copy_peak <= 64)
+    assert.is_nil(delete_err)
+    assert.equals(0, delete_active)
+    assert.is_true(delete_peak > 0 and delete_peak <= 64)
+    tmpdir:assert_exists("src/dir_80/file.txt")
+    tmpdir:assert_not_exists("dest")
+  end)
+
   a.it("Editing a new oil://path/ creates an oil buffer", function()
     local tmpdir_url = "oil://" .. vim.fn.fnamemodify(tmpdir.path, ":p") .. "/"
     vim.cmd.edit({ args = { tmpdir_url } })
